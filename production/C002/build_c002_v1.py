@@ -1,0 +1,556 @@
+# build_c002.py
+# ef - the first tale. OP『悠久の翼』再現制作 C002「午後の教室」v1
+#
+# C002: F155-F172 (18f, 0.75s)。窓光の差す教室を俯瞰気味に捉えた静かなカット。
+# リファレンス実測 (frames/frame_000155-172.jpg, PIL 平均輝度):
+#   - F155-F160 は完全静止 (平均輝度 72.9, フレーム間差分 ~0.02)
+#   - F161-F170 は黒へのリニアフェード (輝度 65.7 -> 0.1, 約 -7.3/f)
+#   - F171-F172 は黒。動きはフェードのみ。
+# 構成 (C001 の実績を踏襲: EEVEE, 2.5D/実ジオメトリ, build スクリプトで再現可能):
+#   - 床: 木目テクスチャ (floor_planks.png) の平面 16x12
+#   - 机・椅子: 学校机 (天板+金属脚+棚板) と椅子をプロシージャルに配置
+#   - 人物: 机に向かう少女のシルエット (暗色, 後ろ姿) + 通学カバン + 本の束
+#   - 窓光: 太陽光 + ゴボ壁 (窓穴2つ+桟) で床に窓形の光パッチを落とす
+#   - フェード: C001 と同じカメラ子黒オーバーレイ (F160=0 -> F170=1)
+#
+# 使い方:
+#   blender --background --python build_c002.py -- still [163]  # 構図確認用 50% TAA8
+#   blender --background --python build_c002.py -- keys         # キーフレーム 100% TAA32
+#   blender --background --python build_c002.py -- full         # keys + プレビュー全18f
+#   blender --background --python build_c002.py -- build        # .blend 保存のみ
+
+import math
+import os
+import sys
+
+import bpy
+from mathutils import Matrix, Vector
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BLEND_PATH = os.path.join(BASE_DIR, "c002.blend")
+RENDERS_DIR = os.path.join(BASE_DIR, "renders")
+PREVIEW_DIR = os.path.join(BASE_DIR, "preview_frames")
+TEX_FLOOR = os.path.join(BASE_DIR, "floor_planks.png")
+
+RES_X, RES_Y, FPS = 1920, 1080, 24
+FRAME_START, FRAME_END = 155, 172
+KEY_FRAMES = (155, 163, 165)
+
+# ----------------------------------------------------------------------
+# 構図パラメータ (ワールド: 床は XY 平面 z=0, 机は -Y を向く)
+# ----------------------------------------------------------------------
+CAM_POS = (2.4, -3.6, 7.0)
+CAM_TARGET = (-0.2, 0.3, 0.1)
+CAM_ROLL_DEG = 0.0
+LENS = 36.0
+
+SUN_DIR = Vector((-1.0, -0.10, -0.85)).normalized()  # 光の進行方向 (+X の窓から)
+SUN_ENERGY = 30.0
+SUN_ANGLE = 0.15
+GOBO_DIST = 7.0            # ゴボ壁までの距離 (太陽方向)
+GOBO_SIZE = (16.0, 12.0)  # ゴボ壁の大きさ (u 幅 x v 高さ)
+WINDOW_SIZE = (1.6, 1.2)  # 窓穴の大きさ (u 幅 x v 高さ)
+# 床に落としたい光パッチの中心 (x, y): 右机・中央・左下へ斜めに並ぶ
+PATCH_CENTERS = [(2.2, 0.8), (1.6, -1.4), (0.0, -3.2)]
+
+FILL_ENERGY = 100.0
+WORLD_BG = (0.05, 0.04, 0.035)
+
+
+def log(msg):
+    print("[c002] " + msg)
+
+
+def link(obj):
+    bpy.context.collection.objects.link(obj)
+    return obj
+
+
+def key(obj, attr, frame, value):
+    setattr(obj, attr, value)
+    obj.keyframe_insert(attr, frame=frame)
+
+
+# ----------------------------------------------------------------------
+# マテリアル
+# ----------------------------------------------------------------------
+def principled(name, color, roughness=0.9, metallic=0.0):
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes["Principled BSDF"]
+    bsdf.inputs["Base Color"].default_value = (*color, 1.0)
+    bsdf.inputs["Roughness"].default_value = roughness
+    bsdf.inputs["Metallic"].default_value = metallic
+    return mat
+
+
+def floor_material():
+    mat = bpy.data.materials.new("FloorWood")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = nt.nodes["Principled BSDF"]
+    bsdf.inputs["Roughness"].default_value = 0.85
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = bpy.data.images.load(TEX_FLOOR)
+    tex.location = (-300, 0)
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    return mat
+
+
+# ----------------------------------------------------------------------
+# ジオメトリ
+# ----------------------------------------------------------------------
+def box(name, loc, scale, mat, rot=(0, 0, 0)):
+    bpy.ops.mesh.primitive_cube_add(location=loc)
+    ob = bpy.context.object
+    ob.name = name
+    ob.scale = scale
+    ob.rotation_euler = rot
+    if mat:
+        ob.data.materials.append(mat)
+    return ob
+
+
+def cylinder_between(name, p_from, p_to, radius, mat):
+    a, b = Vector(p_from), Vector(p_to)
+    dirv = b - a
+    bpy.ops.mesh.primitive_cylinder_add(radius=radius, depth=dirv.length,
+                                        vertices=16)
+    ob = bpy.context.object
+    ob.name = name
+    ob.location = (a + b) * 0.5
+    ob.rotation_mode = "QUATERNION"
+    ob.rotation_quaternion = Vector((0, 0, 1)).rotation_difference(
+        dirv.normalized())
+    if mat:
+        ob.data.materials.append(mat)
+    return ob
+
+
+def make_desk(name, x, y, rot_z, mats, books=False, bag=False):
+    """学校机: 天板 1.15x0.62, 高さ 0.74。脚は金属チューブ 4 本 + 棚板。"""
+    g = link(bpy.data.objects.new(name, None))
+    g.location = (x, y, 0)
+    g.rotation_euler = (0, 0, rot_z)
+
+    def add(ob):
+        ob.parent = g
+        ob.matrix_parent_inverse = Matrix.Identity(4)
+        return ob
+
+    add(box(name + "_top", (0, 0, 0.74), (0.575, 0.31, 0.023),
+            mats["desk_top"]))
+    # 棚板 (本置き)
+    add(box(name + "_shelf", (0, 0, 0.45), (0.50, 0.25, 0.015),
+            mats["metal"]))
+    # 脚 4 本
+    for sx in (-0.52, 0.52):
+        for sy in (-0.26, 0.26):
+            add(cylinder_between(name + f"_leg{sx}{sy}",
+                                 (sx, sy, 0.02), (sx, sy, 0.72), 0.022,
+                                 mats["metal"]))
+    # 側面の横バー 2 本
+    for sy in (-0.26, 0.26):
+        add(box(name + f"_bar{sy}", (0, sy, 0.18), (0.52, 0.015, 0.015),
+                mats["metal"]))
+    if books:
+        add(box(name + "_book1", (0.10, 0.02, 0.485), (0.16, 0.11, 0.02),
+                mats["book"], rot=(0, 0, 0.06)))
+        add(box(name + "_book2", (0.08, 0.0, 0.525), (0.15, 0.10, 0.018),
+                mats["book2"], rot=(0, 0, -0.04)))
+        add(box(name + "_book3", (0.12, 0.04, 0.562), (0.13, 0.09, 0.016),
+                mats["book"], rot=(0, 0, 0.10)))
+    if bag:
+        # 通学カバン: 机の +X 側面に吊るす
+        add(box(name + "_bag", (0.62, 0.0, 0.50), (0.065, 0.18, 0.22),
+                mats["bag"]))
+        add(box(name + "_bagstrap", (0.60, 0.0, 0.72), (0.02, 0.16, 0.02),
+                mats["bag"]))
+    return g
+
+
+def make_chair(name, x, y, rot_z, mats):
+    """椅子: 座面 0.46x0.44 (z=0.44), 背もたれは -Y 側 (椅子は +Y を向く)。
+    リファレンスでは椅子はカメラ側 (-Y) に背を向けて置かれている。"""
+    g = link(bpy.data.objects.new(name, None))
+    g.location = (x, y, 0)
+    g.rotation_euler = (0, 0, rot_z)
+
+    def add(ob):
+        ob.parent = g
+        ob.matrix_parent_inverse = Matrix.Identity(4)
+        return ob
+
+    add(box(name + "_seat", (0, 0, 0.44), (0.23, 0.22, 0.02),
+            mats["chair"]))
+    # 背もたれ (座面の -Y 側、後方へ 8° 傾ける)
+    add(box(name + "_back", (0, -0.235, 0.72), (0.23, 0.02, 0.26),
+            mats["chair"], rot=(-0.14, 0, 0)))
+    for sx in (-0.20, 0.20):
+        for sy in (-0.19, 0.19):
+            add(cylinder_between(name + f"_leg{sx}{sy}",
+                                 (sx, sy, 0.02), (sx, sy, 0.43), 0.02,
+                                 mats["metal"]))
+    for sx in (-0.20, 0.20):
+        add(cylinder_between(name + f"_post{sx}",
+                             (sx, -0.21, 0.44), (sx, -0.26, 0.95), 0.016,
+                             mats["metal"]))
+    return g
+
+
+def make_girl(name, x, y_desk, mats):
+    """机に向かう少女 (後ろ姿のシルエット)。机の -Y 側に座り +Y を向く
+    (カメラは -Y 側にあり、背中と長髪が見える)。グループを Z で 180° 回転し、
+    ローカル -Y (腕・机方向) がワールド +Y を向くようにする。"""
+    g = link(bpy.data.objects.new(name, None))
+    g.location = (x, y_desk - 0.58, 0)
+    g.rotation_euler = (0, 0, math.pi)
+
+    def add(ob):
+        ob.parent = g
+        ob.matrix_parent_inverse = Matrix.Identity(4)
+        return ob
+
+    # 胴 (前傾。角を丸めるためサブディビジョン)
+    torso = add(box(name + "_torso", (0, 0, 0.98), (0.21, 0.14, 0.30),
+                    mats["uniform"], rot=(0.15, 0, 0)))
+    sub = torso.modifiers.new("round", "SUBSURF")
+    sub.levels = 2
+    sub.render_levels = 2
+    # 頭
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.10, location=(0, -0.03, 1.30))
+    head = bpy.context.object
+    head.name = name + "_head"
+    head.data.materials.append(mats["hair"])
+    add(head)
+    # 長髪: 背中へ垂れる
+    add(box(name + "_hair_back", (0, 0.10, 1.05), (0.12, 0.035, 0.25),
+            mats["hair"], rot=(0.10, 0, 0)))
+    for sx in (-0.10, 0.10):
+        add(box(name + f"_hair_side{sx}", (sx, 0.02, 1.15),
+                (0.025, 0.03, 0.175), mats["hair"]))
+    # 腕: 肩から机へ
+    for sx in (-0.16, 0.16):
+        add(cylinder_between(name + f"_arm{sx}",
+                             (sx, -0.02, 1.10), (sx * 0.8, -0.38, 0.80),
+                             0.035, mats["uniform"]))
+    # 脚: 太もも (机の下) + すね + 靴
+    for sx in (-0.09, 0.09):
+        add(cylinder_between(name + f"_thigh{sx}",
+                             (sx, 0.05, 0.55), (sx, -0.30, 0.50), 0.055,
+                             mats["uniform"]))
+        add(cylinder_between(name + f"_shin{sx}",
+                             (sx, -0.30, 0.50), (sx, -0.32, 0.10), 0.045,
+                             mats["uniform"]))
+        add(box(name + f"_shoe{sx}", (sx, -0.36, 0.06), (0.05, 0.09, 0.035),
+                mats["shoe"]))
+    return g
+
+
+# ----------------------------------------------------------------------
+# ゴボ壁 (窓穴つき遮光壁)。太陽方向に垂直な平面に置き、窓形の光を落とす。
+# ----------------------------------------------------------------------
+def gobo_basis():
+    z_up = Vector((0, 0, 1))
+    u = z_up.cross(SUN_DIR).normalized()   # ゴボ平面の横軸
+    v = SUN_DIR.cross(u)                   # ゴボ平面の縦軸 (右手系: u x v = d)
+    return u, v
+
+
+def solve_window_center(q, center, u, v):
+    """床の目標パッチ中心 Q (x, y, z=0) を通る太陽光線とゴボ平面の交点を求め、
+    ゴボ平面座標 (uc, vc) を返す。"""
+    qv = Vector((q[0], q[1], 0.0))
+    s = (qv - center).dot(SUN_DIR)
+    p = qv - SUN_DIR * s
+    rel = p - center
+    return rel.dot(u), rel.dot(v)
+
+
+def gobo_box(name, center, u, v, uc0, uc1, vc0, vc1, mat):
+    """ゴボ平面座標の矩形 [uc0,uc1]x[vc0,vc1] を厚さ 0.06 の箱で作る。"""
+    uc = (uc0 + uc1) * 0.5
+    vc = (vc0 + vc1) * 0.5
+    w = uc1 - uc0
+    h = vc1 - vc0
+    loc = center + u * uc + v * vc
+    rot_mat = Matrix((u, v, SUN_DIR)).transposed()
+    bpy.ops.mesh.primitive_cube_add(location=tuple(loc))
+    ob = bpy.context.object
+    ob.name = name
+    ob.rotation_mode = "QUATERNION"
+    ob.rotation_quaternion = rot_mat.to_quaternion()
+    ob.scale = (w * 0.5, h * 0.5, 0.03)
+    if mat:
+        ob.data.materials.append(mat)
+    return ob
+
+
+def build_gobo(mats):
+    u, v = gobo_basis()
+    center = Vector((0, 0.5, 0.6)) - SUN_DIR * GOBO_DIST
+    log(f"gobo center={tuple(round(c, 2) for c in center)} u={tuple(round(c, 2) for c in u)} v={tuple(round(c, 2) for c in v)}")
+    wu, hv = GOBO_SIZE
+    ww, wh = WINDOW_SIZE
+    centers = [solve_window_center(q, center, u, v) for q in PATCH_CENTERS]
+    for q, (uc, vc) in zip(PATCH_CENTERS, centers):
+        log(f"patch {q} -> window center uc={uc:.2f} vc={vc:.2f}")
+    # 窓の区間 (vc は全窓共通の中心を使う)
+    vc_c = sum(c[1] for c in centers) / len(centers)
+    wins = []
+    for (uc, _vc) in centers:
+        wins.append((uc - ww / 2, uc + ww / 2, vc_c - wh / 2, vc_c + wh / 2))
+    wins.sort()
+    vmin = min(w[2] for w in wins)
+    vmax = max(w[3] for w in wins)
+    pieces = []
+    # 下帯・上帯 (全幅)
+    pieces.append((-wu / 2, wu / 2, -hv / 2, vmin))
+    pieces.append((-wu / 2, wu / 2, vmax, hv / 2))
+    # 縦の柱 (窓の間の vc 帯)
+    bounds = [-wu / 2] + [x for w in wins for x in (w[0], w[1])] + [wu / 2]
+    for i in range(0, len(bounds) - 1, 2):
+        pieces.append((bounds[i], bounds[i + 1], vmin, vmax))
+    # 桟 (各窓の中央に縦桟・横桟)
+    for (uc0, uc1, vc0, vc1) in wins:
+        uc_c = (uc0 + uc1) * 0.5
+        vc_cw = (vc0 + vc1) * 0.5
+        pieces.append((uc_c - 0.10, uc_c + 0.10, vc0, vc1))   # 縦桟
+        pieces.append((uc0, uc1, vc_cw - 0.10, vc_cw + 0.10))  # 横桟
+    for i, (uc0, uc1, vc0, vc1) in enumerate(pieces):
+        gobo_box(f"Gobo_{i:02d}", center, u, v, uc0, uc1, vc0, vc1,
+                 mats["gobo"])
+    log(f"gobo: {len(pieces)} pieces, {len(wins)} windows")
+    return center
+
+
+# ----------------------------------------------------------------------
+# シーン構築
+# ----------------------------------------------------------------------
+def build_scene():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.engine = "BLENDER_EEVEE"
+    scene.render.resolution_x = RES_X
+    scene.render.resolution_y = RES_Y
+    scene.render.resolution_percentage = 100
+    scene.render.fps = FPS
+    scene.render.fps_base = 1.0
+    scene.frame_start = FRAME_START
+    scene.frame_end = FRAME_END
+    scene.view_settings.view_transform = "Standard"
+    scene.view_settings.look = "None"
+    try:
+        scene.eevee.taa_render_samples = 32
+        scene.eevee.use_raytracing = False
+    except Exception as e:
+        log(f"eevee settings skipped: {e}")
+
+    world = bpy.data.worlds.new("World")
+    scene.world = world
+    world.use_nodes = True
+    bg = world.node_tree.nodes["Background"]
+    bg.inputs[0].default_value = (*WORLD_BG, 1.0)
+    bg.inputs[1].default_value = 1.0
+
+    mats = {
+        "floor": floor_material(),
+        "desk_top": principled("DeskTop", (0.32, 0.31, 0.29), 0.8),
+        "metal": principled("MetalFrame", (0.12, 0.14, 0.16), 0.5, 0.3),
+        "chair": principled("ChairDark", (0.18, 0.20, 0.22), 0.85),
+        "book": principled("BookDark", (0.15, 0.16, 0.20), 0.9),
+        "book2": principled("BookBrown", (0.20, 0.16, 0.12), 0.9),
+        "uniform": principled("UniformNavy", (0.16, 0.16, 0.20), 0.95),
+        "hair": principled("HairDark", (0.12, 0.10, 0.08), 0.9),
+        "shoe": principled("ShoeDark", (0.07, 0.06, 0.06), 0.7),
+        "bag": principled("BagBrown", (0.16, 0.11, 0.07), 0.9),
+        "gobo": principled("GoboBlack", (0.02, 0.02, 0.02), 1.0),
+    }
+
+    # 床 (20x16。カメラの画角の端まで届くよう広めに)
+    bpy.ops.mesh.primitive_plane_add(size=1.0, location=(0, 0, 0))
+    floor = bpy.context.object
+    floor.name = "Floor"
+    floor.scale = (10.0, 8.0, 1.0)
+    floor.data.materials.append(mats["floor"])
+
+    # 机・椅子・人物の配置 (リファレンス F155 の構図に合わせる)。
+    # 机は +Y (教室の前) を向き、椅子・人物は机の -Y 側 (カメラ側)。
+    make_desk("DeskGirl", 0.0, 2.6, 0.0, mats, bag=True)
+    make_chair("ChairGirl", 0.0, 1.95, 0.0, mats)
+    make_girl("Girl", 0.0, 2.6, mats)
+    make_desk("DeskRight", 2.6, 0.4, 0.0, mats, books=True)
+    make_chair("ChairRight", 2.6, -0.25, 0.0, mats)
+    make_desk("DeskFront", 0.0, -1.8, 0.0, mats)
+    make_chair("ChairFront", 0.0, -2.45, 0.0, mats)
+    make_desk("DeskLeftFront", -2.8, -1.8, 0.0, mats)
+    make_chair("ChairLeftFront", -2.8, -2.45, 0.0, mats)
+    make_desk("DeskBackRight", 2.6, 2.6, 0.0, mats)
+    make_chair("ChairBackRight", 2.6, 1.95, 0.0, mats)
+    make_chair("ChairForeground", 3.0, -2.4, -0.2, mats)
+    make_desk("DeskBottom", 0.6, -3.4, 0.15, mats)
+
+    # ゴボ壁 (窓光)
+    build_gobo(mats)
+
+    # ライト
+    sun_data = bpy.data.lights.new("Sun", "SUN")
+    sun_data.energy = SUN_ENERGY
+    sun_data.angle = SUN_ANGLE
+    sun_data.color = (1.0, 0.92, 0.75)
+    sun = link(bpy.data.objects.new("Sun", sun_data))
+    sun.rotation_mode = "QUATERNION"
+    sun.rotation_quaternion = SUN_DIR.to_track_quat("-Z", "Y")
+
+    fill_data = bpy.data.lights.new("FillArea", "AREA")
+    fill_data.energy = FILL_ENERGY
+    fill_data.shape = "RECTANGLE"
+    fill_data.size = 8.0
+    fill_data.size_y = 5.0
+    fill_data.color = (1.0, 0.88, 0.75)
+    try:
+        fill_data.use_shadow = False
+    except Exception as e:
+        log(f"fill shadow off skipped: {e}")
+    fill = link(bpy.data.objects.new("FillArea", fill_data))
+    fill.location = (2.0, -3.0, 4.5)
+    fill.rotation_mode = "QUATERNION"
+    aim = Vector((0, 0.5, 0)) - Vector(fill.location)
+    fill.rotation_quaternion = aim.to_track_quat("-Z", "Y")
+
+    # カメラ
+    cam_data = bpy.data.cameras.new("Cam")
+    cam_data.lens = LENS
+    cam = link(bpy.data.objects.new("Cam", cam_data))
+    cam.location = CAM_POS
+    cam.rotation_mode = "QUATERNION"
+    aim = Vector(CAM_TARGET) - Vector(CAM_POS)
+    q = aim.to_track_quat("-Z", "Y")
+    if CAM_ROLL_DEG:
+        from mathutils import Quaternion
+        q = q @ Quaternion((0, 0, 1), math.radians(CAM_ROLL_DEG))
+    cam.rotation_quaternion = q
+    scene.camera = cam
+
+    # フェード用 黒オーバーレイ (カメラ子, C001 と同じ方式)
+    fade_mat = bpy.data.materials.new("FadeBlack")
+    fade_mat.use_nodes = True
+    nt = fade_mat.node_tree
+    out = nt.nodes["Material Output"]
+    nt.nodes.remove(nt.nodes["Principled BSDF"])
+    mix = nt.nodes.new("ShaderNodeMixShader")
+    transp = nt.nodes.new("ShaderNodeBsdfTransparent")
+    emit = nt.nodes.new("ShaderNodeEmission")
+    emit.inputs["Color"].default_value = (0, 0, 0, 1)
+    emit.inputs["Strength"].default_value = 1.0
+    nt.links.new(transp.outputs["BSDF"], mix.inputs[1])
+    nt.links.new(emit.outputs["Emission"], mix.inputs[2])
+    nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
+    try:
+        fade_mat.surface_render_method = "BLENDED"
+    except Exception as e:
+        log(f"surface_render_method skipped: {e}")
+    bpy.ops.mesh.primitive_plane_add(size=1.0)
+    fade = bpy.context.object
+    fade.name = "FadeOverlay"
+    fade.scale = (1.6, 1.0, 1.0)
+    fade.data.materials.append(fade_mat)
+    fade.parent = cam
+    fade.matrix_parent_inverse = Matrix.Identity(4)
+    fade.location = (0, 0, -0.55)
+    fade.rotation_euler = (0, 0, 0)
+    for prop in ("visible_shadow", "visible_diffuse", "visible_glossy",
+                 "visible_transmission", "visible_volume_scatter"):
+        if hasattr(fade, prop):
+            setattr(fade, prop, False)
+
+    # コンポジター: 軽いブルーム (C001 と同じ)
+    try:
+        ng = bpy.data.node_groups.new("Compositor", "CompositorNodeTree")
+        scene.compositing_node_group = ng
+        ng.interface.new_socket(name="Image", in_out="INPUT",
+                                socket_type="NodeSocketColor")
+        ng.interface.new_socket(name="Image", in_out="OUTPUT",
+                                socket_type="NodeSocketColor")
+        rl = ng.nodes.new("CompositorNodeRLayers")
+        gl = ng.nodes.new("CompositorNodeGlare")
+        gout = ng.nodes.new("NodeGroupOutput")
+        gl.inputs["Type"].default_value = "Bloom"
+        gl.inputs["Threshold"].default_value = 0.9
+        gl.inputs["Strength"].default_value = 0.0
+        gl.inputs["Size"].default_value = 0.7
+        ng.links.new(rl.outputs["Image"], gl.inputs["Image"])
+        ng.links.new(gl.outputs["Image"], gout.inputs["Image"])
+        log("compositor: bloom glare set")
+    except Exception as e:
+        log(f"compositor skipped: {e}")
+
+    # ------------------------------------------------------------------
+    # アニメーション: 静止 + 終盤フェードアウト (F160=0 -> F170=1)
+    # ------------------------------------------------------------------
+    fac = mix.inputs[0]
+    for f, v in ((155, 0.0), (160, 0.0), (170, 1.0), (172, 1.0)):
+        fac.default_value = v
+        fac.keyframe_insert("default_value", frame=f)
+
+    bpy.ops.wm.save_as_mainfile(filepath=BLEND_PATH, check_existing=False)
+    log(f"saved: {BLEND_PATH}")
+    return scene
+
+
+# ----------------------------------------------------------------------
+# レンダー
+# ----------------------------------------------------------------------
+def render_stills(scene, frames, res_pct=100, taa=32, out_dir=None):
+    out_dir = out_dir or RENDERS_DIR
+    os.makedirs(out_dir, exist_ok=True)
+    scene.render.resolution_percentage = res_pct
+    scene.render.image_settings.file_format = "PNG"
+    try:
+        scene.eevee.taa_render_samples = taa
+    except Exception as e:
+        log(f"taa set failed: {e}")
+    for f in frames:
+        scene.frame_set(f)
+        scene.render.filepath = os.path.join(out_dir, f"key_F{f:03d}.png")
+        bpy.ops.render.render(write_still=True)
+        log(f"rendered key F{f}")
+
+
+def render_preview(scene):
+    os.makedirs(PREVIEW_DIR, exist_ok=True)
+    scene.render.resolution_percentage = 50
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.filepath = os.path.join(PREVIEW_DIR, "frame_####")
+    try:
+        scene.eevee.taa_render_samples = 4
+    except Exception as e:
+        log(f"taa set failed: {e}")
+    scene.frame_start, scene.frame_end = FRAME_START, FRAME_END
+    bpy.ops.render.render(animation=True)
+    log("preview sequence rendered")
+
+
+def main():
+    args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else ["build"]
+    mode = args[0] if args else "build"
+    scene = build_scene()
+    if mode == "still":
+        frame = int(args[1]) if len(args) > 1 else 163
+        render_stills(scene, (frame,), res_pct=50, taa=16,
+                      out_dir=os.path.join(BASE_DIR, "renders"))
+        # still は check_ という別名で保存し直す (keys と区別)
+        src = os.path.join(RENDERS_DIR, f"key_F{frame:03d}.png")
+        dst = os.path.join(RENDERS_DIR, f"check_F{frame:03d}.png")
+        if os.path.exists(src):
+            os.replace(src, dst)
+            log(f"check still -> {dst}")
+    elif mode == "keys":
+        render_stills(scene, KEY_FRAMES)
+    elif mode == "full":
+        render_stills(scene, KEY_FRAMES)
+        render_preview(scene)
+    log(f"mode={mode} done")
+
+
+main()
